@@ -36,6 +36,8 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 #lab{font-size:18px;color:#b3c0ca}
 #clock.now #lab{color:#1b1500}
 #clock.paused #time{opacity:.55}
+#clock.late{background:#c93a32;color:#fff}
+#clock.late #lab,#clock.late #sub{color:#fff}
 #warn{border-radius:16px;padding:16px;font-size:20px;font-weight:700;background:#e5534b;color:#fff}
 [hidden]{display:none!important}
 .sounds{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
@@ -47,7 +49,7 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 <main>
  <div class="row"><span>每分鐘 110 下</span><span id="dot"></span></div>
  <div class="stats"><div><span>總時長</span><b id="total">00:00</b></div><div><span id="rlab">循環</span><b id="round">0 輪</b></div></div>
- <div id="clock"><div id="lab">本輪時間</div><div id="time">00:00</div><div id="status">按「開始」播放節拍</div><div id="sub">每 2 分鐘提醒評估呼吸</div></div>
+ <div id="clock"><div id="lab">本輪時間</div><div id="time">00:00</div><div id="status">按「開始」播放節拍</div><div id="sub">滿 2 分鐘自動停止，評估呼吸</div></div>
  <button id="warn" hidden>聲音中斷了，點這裡恢復</button>
  <div class="sounds" role="group" aria-label="節拍聲音">
   <button data-s="wood">木魚</button><button data-s="marimba">木琴</button><button data-s="drum">低鼓</button><button data-s="beep">嗶聲</button>
@@ -56,21 +58,20 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 </main>
 <script>
 const SHORTCUT='CPR節拍器';           // 必須和 iPhone 捷徑的名稱完全相同
-const BPM=110, CYCLE=120, SOON=10, SHOW=10, MAXCUES=30;
+const BPM=110, CYCLE=120, SOON=10, LATE=10;
 const $=id=>document.getElementById(id);
 const SOUNDS={
  wood:{"len": 0.22, "att": 0.002, "g": 2.2, "p": [[820, 1, 0.06], [1640, 0.45, 0.04], [2460, 0.15, 0.02]]},
  marimba:{"len": 0.36, "att": 0.003, "g": 2.0, "p": [[660, 1, 0.12], [1320, 0.5, 0.08], [2640, 0.15, 0.03]]},
  drum:{"len": 0.28, "att": 0.004, "g": 2.5, "p": [[400, 1, 0.08], [800, 0.8, 0.07], [1200, 0.4, 0.05]]},
  beep:{"len": 0.13, "att": 0.006, "g": 1.6, "p": [[1000, 1, 9], [2000, 0.2, 9]]}};
-const DING={"len": 0.5, "att": 0.006, "g": 1.8, "p": [[1175, 1, 0.25], [2350, 0.2, 0.1]]},DONG={"len": 0.6, "att": 0.006, "g": 1.8, "p": [[784, 1, 0.3], [1568, 0.3, 0.15]]};
 let sound='wood';
 try{const s=localStorage.getItem('cprSound');if(SOUNDS[s])sound=s}catch(e){}
 // 捷徑開啟網頁時帶入的原本音量，例如 ?v=0.45
 let vol=parseFloat((new URLSearchParams(location.search).get('v')||'').replace(',','.'));
 if(vol>1&&vol<=100)vol/=100;
 if(!(vol>=0&&vol<=1))vol=null;
-let ctx,out,loop,cues=[],running=false,paused=false,startMs=0,act=0,mark0=0,pauseMs=0,ack=0,beat0=0,lock=null;
+let ctx,out,loop,running=false,paused=false,startMs=0,act=0,mark0=0,pauseMs=0,done=0,checking=false,beat0=0,lock=null;
 
 function note(n,total,gain){
  const sr=ctx.sampleRate,b=ctx.createBuffer(1,Math.round(total*sr),sr),d=b.getChannelData(0),L=Math.floor(n.len*sr);let m=0;
@@ -79,22 +80,22 @@ function note(n,total,gain){
  for(let j=0;j<L;j++)d[j]=gain*Math.tanh(n.g*d[j]/m)/Math.tanh(n.g)*Math.min(1,j/sr/n.att)*Math.min(1,(L-j)/(.012*sr));
  return b}
 function play(b,t,l){const s=ctx.createBufferSource();s.buffer=b;s.loop=!!l;s.connect(out);s.start(t);return s}
-function silence(){[loop,...cues].forEach(s=>{if(s)try{s.stop();s.disconnect()}catch(e){}});loop=null;cues=[]}
-// elapsed：實際按壓時間（不含暫停）；total：從開始到現在（含暫停）
+function silence(){if(loop)try{loop.stop();loop.disconnect()}catch(e){}loop=null}
+// done：已完成輪數；elapsed：本輪按壓時間（不含暫停）；total：從開始到現在（含暫停）
 const elapsed=()=>act+(paused?0:(Date.now()-mark0)/1000),total=()=>(Date.now()-startMs)/1000;
 function schedule(){
  silence();
  beat0=ctx.currentTime+.05;
  loop=play(note(SOUNDS[sound],60/BPM,.92),beat0,true);
- const e=elapsed(),di=note(DING,DING.len,.7),dn=note(DONG,DONG.len,.7);
- for(let k=Math.floor(e/CYCLE)+1,i=0;i<MAXCUES;i++,k++){const t=ctx.currentTime+k*CYCLE-e;cues.push(play(di,t),play(dn,t+.5))}
+ // 滿 2 分鐘時節拍準時停止
+ loop.stop(ctx.currentTime+Math.max(.01,CYCLE-elapsed()-.02));
 }
 async function ensure(){
  if(!ctx){
   // 讓 iPhone 靜音模式下仍有聲音（iOS 17 以後）
   try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
   ctx=new(window.AudioContext||window.webkitAudioContext)();
-  // 提示音和節拍重疊時避免破音
+  // 避免破音
   const pre=ctx.createGain(),lim=ctx.createWaveShaper(),c=new Float32Array(4097);pre.gain.value=.5;
   for(let i=0;i<4097;i++){const x=(i/2048-1)*2,a=Math.abs(x);c[i]=a<.8?x:Math.sign(x)*(.8+.18*Math.tanh((a-.8)/.18))}
   lim.curve=c;pre.connect(lim);lim.connect(ctx.destination);out=pre;
@@ -105,32 +106,33 @@ async function wake(){try{if(navigator.wakeLock&&!lock){lock=await navigator.wak
 async function recover(){if(!running)return;wake();if(paused)return;const was=ctx.state==='running',ok=await ensure();if(ok&&!was&&running&&!paused)schedule();$('warn').hidden=ok||!running||paused}
 function buttons(){
  $('btns').className=running?'two':'';$('end').hidden=!running;
- $('main').textContent=!running?'重新開始':paused?'繼續':'暫停';$('main').className=running&&!paused?'pause':''}
+ $('main').textContent=!running?'重新開始':checking?'開始':paused?'繼續':'暫停';$('main').className=running&&!paused?'pause':''}
 async function begin(){const ok=await ensure();if(!running||paused)return;if(ok)schedule();$('warn').hidden=ok}
 function start(){
- running=true;paused=false;act=0;ack=0;startMs=mark0=Date.now();buttons();wake();begin();frame()}
+ running=true;paused=checking=false;act=done=0;startMs=mark0=Date.now();buttons();wake();begin();frame()}
 function pause(){
  act=elapsed();paused=true;pauseMs=Date.now();silence();$('warn').hidden=true;buttons()}
-function resume(){
- // 在「評估呼吸」時暫停，繼續後就從新的一輪 00:00 開始
- const n=Math.floor(act/CYCLE);
- if(n>ack&&act-n*CYCLE<SHOW){act=n*CYCLE;ack=n}
- paused=false;mark0=Date.now();buttons();begin()}
+function resume(){paused=checking=false;mark0=Date.now();buttons();begin()}
+function check(){
+ // 滿 2 分鐘：停止節拍，等評估完手動按「開始」
+ pauseMs=mark0+(CYCLE-act)*1000;done++;act=0;paused=checking=true;silence();$('warn').hidden=true;buttons()}
 function stop(){
- const t=fmt(total()),e=elapsed(),n=Math.floor(e/CYCLE);running=paused=false;silence();if(lock)lock.release();
- buttons();$('warn').hidden=true;$('clock').className='';$('dot').style.opacity=.2;
+ const t=fmt(total()),n=done,e=n*CYCLE+elapsed();running=paused=checking=false;silence();if(lock)lock.release();
+ buttons();$('warn').hidden=true;$('clock').className='';$('lab').textContent='總時長';$('time').textContent=t;$('dot').style.opacity=.2;
  $('total').textContent=t;$('rlab').textContent='完成循環';$('round').textContent=n+' 輪';
  $('status').textContent='已結束';$('sub').textContent='按壓時間 '+fmt(e);
  if(vol!==null)location.href='shortcuts://run-shortcut?name='+encodeURIComponent(SHORTCUT)+'&input=text&text='+vol}
 const fmt=s=>{s=Math.max(0,Math.floor(s));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')};
 function frame(){
  if(!running)return;
- const e=elapsed(),n=Math.floor(e/CYCLE),into=e-n*CYCLE,left=Math.ceil(CYCLE-into);
- const st=n>ack&&into<SHOW?'now':left<=SOON?'soon':'';
- $('clock').className=st+(paused?' paused':'');$('time').textContent=fmt(into);
- $('total').textContent=fmt(total());$('rlab').textContent='循環';$('round').textContent='第 '+(n+1)+' 輪';
- $('status').textContent=(st==='now'?'評估呼吸':paused?'已暫停':st==='soon'?'準備評估呼吸':'持續按壓');
- $('sub').textContent=paused?'已暫停 '+fmt((Date.now()-pauseMs)/1000):st==='now'?'已完成 '+n+' 輪':'距離評估 '+fmt(left);
+ if(!paused&&elapsed()>=CYCLE)check();
+ const e=elapsed(),left=Math.ceil(CYCLE-e),held=(Date.now()-pauseMs)/1000;
+ $('total').textContent=fmt(total());
+ $('rlab').textContent=checking?'完成循環':'循環';$('round').textContent=checking?done+' 輪':'第 '+(done+1)+' 輪';
+ $('lab').textContent=checking?'評估時間':'本輪時間';$('time').textContent=fmt(checking?held:e);
+ $('clock').className=checking?(held>=LATE?'late':'now'):paused?'paused':left<=SOON?'soon':'';
+ $('status').textContent=checking?'評估呼吸':paused?'已暫停':left<=SOON?'準備評估呼吸':'持續按壓';
+ $('sub').textContent=checking?'需繼續按壓請按「開始」':paused?'已暫停 '+fmt(held):'距離評估 '+fmt(left);
  const ph=ctx&&!paused&&ctx.state==='running'?((ctx.currentTime-beat0)*BPM/60)%1:1;$('dot').style.opacity=ph>=0&&ph<.35?1:.2;
  requestAnimationFrame(frame)}
 function mark(){document.querySelectorAll('[data-s]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s===sound))}
