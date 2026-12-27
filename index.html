@@ -24,7 +24,18 @@ main{min-height:100dvh;max-width:560px;margin:auto;display:flex;flex-direction:c
 button{font:inherit;color:inherit;border:0;cursor:pointer}
 button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 #main{height:112px;border-radius:24px;font-size:34px;font-weight:700;background:#5fd0a5;color:#06231a}
-#main.stop{background:#e5534b;color:#fff}
+#btns{display:grid;gap:12px}
+#btns.two{grid-template-columns:3fr 2fr}
+#btns.two button{font-size:30px}
+#main.pause{background:#f2f5f7;color:#0f1720}
+#end{height:112px;border-radius:24px;font-weight:700;background:#e5534b;color:#fff}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.stats div{background:#1f2b37;border-radius:18px;padding:12px 8px;text-align:center}
+.stats span{display:block;font-size:17px;color:#b3c0ca}
+.stats b{display:block;font-size:34px;line-height:1.25;font-variant-numeric:tabular-nums}
+#lab{font-size:18px;color:#b3c0ca}
+#clock.now #lab{color:#1b1500}
+#clock.paused #time{opacity:.55}
 #warn{border-radius:16px;padding:16px;font-size:20px;font-weight:700;background:#e5534b;color:#fff}
 [hidden]{display:none!important}
 .sounds{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
@@ -35,12 +46,13 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 <body>
 <main>
  <div class="row"><span>每分鐘 110 下</span><span id="dot"></span></div>
- <div id="clock"><div id="time">00:00</div><div id="status">按「開始」播放節拍</div><div id="sub">每 2 分鐘提醒評估呼吸</div></div>
+ <div class="stats"><div><span>總時長</span><b id="total">00:00</b></div><div><span id="rlab">循環</span><b id="round">0 輪</b></div></div>
+ <div id="clock"><div id="lab">本輪時間</div><div id="time">00:00</div><div id="status">按「開始」播放節拍</div><div id="sub">每 2 分鐘提醒評估呼吸</div></div>
  <button id="warn" hidden>聲音中斷了，點這裡恢復</button>
  <div class="sounds" role="group" aria-label="節拍聲音">
   <button data-s="wood">木魚</button><button data-s="marimba">木琴</button><button data-s="drum">低鼓</button><button data-s="beep">嗶聲</button>
  </div>
- <button id="main">開始</button>
+ <div id="btns"><button id="main">開始</button><button id="end" hidden>結束</button></div>
 </main>
 <script>
 const SHORTCUT='CPR節拍器';           // 必須和 iPhone 捷徑的名稱完全相同
@@ -58,7 +70,7 @@ try{const s=localStorage.getItem('cprSound');if(SOUNDS[s])sound=s}catch(e){}
 let vol=parseFloat((new URLSearchParams(location.search).get('v')||'').replace(',','.'));
 if(vol>1&&vol<=100)vol/=100;
 if(!(vol>=0&&vol<=1))vol=null;
-let ctx,out,loop,cues=[],running=false,startMs=0,beat0=0,lock=null;
+let ctx,out,loop,cues=[],running=false,paused=false,startMs=0,act=0,mark0=0,pauseMs=0,ack=0,beat0=0,lock=null;
 
 function note(n,total,gain){
  const sr=ctx.sampleRate,b=ctx.createBuffer(1,Math.round(total*sr),sr),d=b.getChannelData(0),L=Math.floor(n.len*sr);let m=0;
@@ -68,7 +80,8 @@ function note(n,total,gain){
  return b}
 function play(b,t,l){const s=ctx.createBufferSource();s.buffer=b;s.loop=!!l;s.connect(out);s.start(t);return s}
 function silence(){[loop,...cues].forEach(s=>{if(s)try{s.stop();s.disconnect()}catch(e){}});loop=null;cues=[]}
-const elapsed=()=>(Date.now()-startMs)/1000;
+// elapsed：實際按壓時間（不含暫停）；total：從開始到現在（含暫停）
+const elapsed=()=>act+(paused?0:(Date.now()-mark0)/1000),total=()=>(Date.now()-startMs)/1000;
 function schedule(){
  silence();
  beat0=ctx.currentTime+.05;
@@ -85,34 +98,47 @@ async function ensure(){
   const pre=ctx.createGain(),lim=ctx.createWaveShaper(),c=new Float32Array(4097);pre.gain.value=.5;
   for(let i=0;i<4097;i++){const x=(i/2048-1)*2,a=Math.abs(x);c[i]=a<.8?x:Math.sign(x)*(.8+.18*Math.tanh((a-.8)/.18))}
   lim.curve=c;pre.connect(lim);lim.connect(ctx.destination);out=pre;
-  ctx.onstatechange=()=>{$('warn').hidden=!running||ctx.state==='running'}}
+  ctx.onstatechange=()=>{$('warn').hidden=!running||paused||ctx.state==='running'}}
  if(ctx.state!=='running')await Promise.race([ctx.resume().catch(()=>{}),new Promise(r=>setTimeout(r,800))]);
  return ctx.state==='running'}
 async function wake(){try{if(navigator.wakeLock&&!lock){lock=await navigator.wakeLock.request('screen');lock.addEventListener('release',()=>{lock=null})}}catch(e){}}
-async function recover(){if(!running)return;const was=ctx.state==='running',ok=await ensure();if(ok&&!was&&running)schedule();$('warn').hidden=ok||!running;wake()}
-async function start(){
- running=true;startMs=Date.now();$('main').textContent='結束';$('main').className='stop';wake();
- const ok=await ensure();if(!running)return;if(ok)schedule();$('warn').hidden=ok;frame()}
+async function recover(){if(!running)return;wake();if(paused)return;const was=ctx.state==='running',ok=await ensure();if(ok&&!was&&running&&!paused)schedule();$('warn').hidden=ok||!running||paused}
+function buttons(){
+ $('btns').className=running?'two':'';$('end').hidden=!running;
+ $('main').textContent=!running?'重新開始':paused?'繼續':'暫停';$('main').className=running&&!paused?'pause':''}
+async function begin(){const ok=await ensure();if(!running||paused)return;if(ok)schedule();$('warn').hidden=ok}
+function start(){
+ running=true;paused=false;act=0;ack=0;startMs=mark0=Date.now();buttons();wake();begin();frame()}
+function pause(){
+ act=elapsed();paused=true;pauseMs=Date.now();silence();$('warn').hidden=true;buttons()}
+function resume(){
+ // 在「評估呼吸」時暫停，繼續後就從新的一輪 00:00 開始
+ const n=Math.floor(act/CYCLE);
+ if(n>ack&&act-n*CYCLE<SHOW){act=n*CYCLE;ack=n}
+ paused=false;mark0=Date.now();buttons();begin()}
 function stop(){
- const total=fmt(elapsed());running=false;silence();if(lock)lock.release();
- $('main').textContent='重新開始';$('main').className='';$('warn').hidden=true;$('clock').className='';$('dot').style.opacity=.2;
- $('time').textContent=total;$('status').textContent='已結束';$('sub').textContent='總時間 '+total;
+ const t=fmt(total()),e=elapsed(),n=Math.floor(e/CYCLE);running=paused=false;silence();if(lock)lock.release();
+ buttons();$('warn').hidden=true;$('clock').className='';$('dot').style.opacity=.2;
+ $('total').textContent=t;$('rlab').textContent='完成循環';$('round').textContent=n+' 輪';
+ $('status').textContent='已結束';$('sub').textContent='按壓時間 '+fmt(e);
  if(vol!==null)location.href='shortcuts://run-shortcut?name='+encodeURIComponent(SHORTCUT)+'&input=text&text='+vol}
 const fmt=s=>{s=Math.max(0,Math.floor(s));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')};
 function frame(){
  if(!running)return;
  const e=elapsed(),n=Math.floor(e/CYCLE),into=e-n*CYCLE,left=Math.ceil(CYCLE-into);
- const st=n>0&&into<SHOW?'now':left<=SOON?'soon':'';
- $('clock').className=st;$('time').textContent=fmt(e);
- $('status').textContent=st==='now'?'評估呼吸':st==='soon'?'準備評估呼吸':'持續按壓';
- $('sub').textContent=st==='now'?'第 '+n+' 次評估':'距離下次評估 '+fmt(left);
- const ph=ctx.state==='running'?((ctx.currentTime-beat0)*BPM/60)%1:1;$('dot').style.opacity=ph>=0&&ph<.35?1:.2;
+ const st=n>ack&&into<SHOW?'now':left<=SOON?'soon':'';
+ $('clock').className=st+(paused?' paused':'');$('time').textContent=fmt(into);
+ $('total').textContent=fmt(total());$('rlab').textContent='循環';$('round').textContent='第 '+(n+1)+' 輪';
+ $('status').textContent=(st==='now'?'評估呼吸':paused?'已暫停':st==='soon'?'準備評估呼吸':'持續按壓');
+ $('sub').textContent=paused?'已暫停 '+fmt((Date.now()-pauseMs)/1000):st==='now'?'已完成 '+n+' 輪':'距離評估 '+fmt(left);
+ const ph=ctx&&!paused&&ctx.state==='running'?((ctx.currentTime-beat0)*BPM/60)%1:1;$('dot').style.opacity=ph>=0&&ph<.35?1:.2;
  requestAnimationFrame(frame)}
 function mark(){document.querySelectorAll('[data-s]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s===sound))}
 document.querySelectorAll('[data-s]').forEach(b=>b.onclick=async()=>{
  sound=b.dataset.s;mark();try{localStorage.setItem('cprSound',sound)}catch(e){}
- if(await ensure()){if(running)schedule();else for(let i=0;i<4;i++)play(note(SOUNDS[sound],.4,.92),ctx.currentTime+.05+i*60/BPM)}});
-$('main').onclick=()=>running?stop():start();
+ if(await ensure()){if(running){if(!paused)schedule()}else for(let i=0;i<4;i++)play(note(SOUNDS[sound],.4,.92),ctx.currentTime+.05+i*60/BPM)}});
+$('main').onclick=()=>!running?start():paused?resume():pause();
+$('end').onclick=stop;
 $('warn').onclick=recover;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)recover()});
 mark();
